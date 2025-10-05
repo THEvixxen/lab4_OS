@@ -6,6 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 
+extern void inc_ref(uint64 pa);
+extern int dec_ref(uint64 pa);
+extern int get_ref(uint64 pa);
+
 struct spinlock tickslock;
 uint ticks;
 
@@ -68,9 +72,75 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if (r_scause() == 15) {
+    //
+    // Store (write) page fault -> attempt Copy-On-Write (COW) handling.
+    //
+    // Notes:
+    // - If the faulting VA is not mapped (no valid PTE), fall back to vmfault()
+    //   (which handles lazily-allocated pages in your tree). vmfault() in
+    //   this xv6 returns non-zero on success, so we treat vmfault(...) != 0
+    //   as "handled".
+    // - If the PTE exists but is not writable, we check the physical page's
+    //   refcount. If refcount > 1 we allocate a new page, copy contents and
+    //   install a writable mapping for this process. If refcount == 1 we
+    //   simply set the PTE write bit.
+    //
+    uint64 fault_addr = r_stval();
+    uint64 va = PGROUNDDOWN(fault_addr);
+    pte_t *pte = walk(p->pagetable, va, 0);
+
+    if(pte == 0 || (*pte & PTE_V) == 0){
+      // Not mapped: try existing lazy-allocation handler.
+      // vmfault returns non-zero on success in your tree.
+      if(vmfault(p->pagetable, fault_addr, 0) == 0){
+        // vmfault didn't handle it -> unexpected
+        printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+        printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+        setkilled(p);
+      }
+    } else {
+      // There is a mapping. If PTE_W is already set, this is unexpected.
+      if(*pte & PTE_W){
+        // shouldn't happen for normal COW semantics
+        setkilled(p);
+      } else {
+        // Normal COW servicing
+        uint64 pa = PTE2PA(*pte);
+
+        // If more than one reference -> allocate a private copy
+        if(get_ref(pa) > 1){
+          char *mem = kalloc();
+          if(mem == 0){
+            // out of memory
+            setkilled(p);
+          } else {
+            // copy the contents from the old physical page into the new page
+            // In xv6-riscv, physical memory is mapped directly, so just cast the address
+            memmove(mem, (char*)pa, PGSIZE);
+            dec_ref(pa);
+            uint64 flags = PTE_FLAGS(*pte);
+            *pte = PA2PTE((uint64)mem) | flags | PTE_W;
+
+
+            // make PTE change visible to hardware
+            sfence_vma();
+          }
+        } else {
+          // only this process references the physical page: make it writable
+          *pte |= PTE_W;
+          sfence_vma();
+        }
+      }
+    }
+  } else if (r_scause() == 13) {
+    // Load page fault (or instruction fault mapped similarly) -> lazy allocate
+    // vmfault returns non-zero on success in your tree
+    if(vmfault(p->pagetable, r_stval(), 1) == 0){
+      printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+      setkilled(p);
+    }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
@@ -216,4 +286,3 @@ devintr()
     return 0;
   }
 }
-

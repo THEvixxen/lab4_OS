@@ -8,6 +8,10 @@
 #include "proc.h"
 #include "fs.h"
 
+extern void inc_ref(uint64 pa);
+extern int dec_ref(uint64 pa);
+extern int get_ref(uint64 pa);
+
 /*
  * the kernel's page table.
  */
@@ -293,35 +297,45 @@ uvmfree(pagetable_t pagetable, uint64 sz)
 // physical memory.
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
+// kernel/vm.c
+// add externs at top of the file (after includes)
+extern void inc_ref(uint64 pa);
+extern int dec_ref(uint64 pa);
+extern int get_ref(uint64 pa);
+
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
-  uint64 pa, i;
-  uint flags;
-  char *mem;
-
+  uint64 pa;
+  uint64 i;
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      return -1;
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
-    }
-  }
-  return 0;
+      return -1;
 
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
-  return -1;
+    pa = PTE2PA(*pte);
+    // Map same physical page into child's pagetable as read-only
+    if(mappages(new, i, PGSIZE, pa, PTE_FLAGS(*pte) & ~PTE_W) != 0){
+      // on error, unmap pages we've added
+      uvmunmap(new, 0, i, 1);
+      return -1;
+    }
+
+    // Clear write bit on parent's PTE so both are read-only
+    *pte &= ~PTE_W;
+
+    // Increment reference for shared page
+    inc_ref(pa);
+  }
+
+  // since we changed parent's page table entries, flush TLB for correctness
+  sfence_vma();
+
+  return 0;
 }
+
 
 // mark a PTE invalid for user access.
 // used by exec for the user stack guard page.
